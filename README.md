@@ -41,7 +41,7 @@ Install:
 ## 2. Ambil kode
 
 ```bash
-git clone https://github.com/nazwaaliya1710/pid-suhu-pipeline.git
+git clone https://github.com/kayeouls/pid-suhu-pipeline.git
 cd pid-suhu-pipeline
 ```
 
