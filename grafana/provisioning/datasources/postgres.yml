@@ -1,0 +1,17 @@
+apiVersion: 1
+datasources:
+  - name: SensorDB
+    uid: sensordb
+    type: grafana-postgresql-datasource
+    access: proxy
+    url: postgres:5432
+    user: report_reader          # role READ-ONLY
+    isDefault: true
+    jsonData:
+      database: ${POSTGRES_DB}
+      sslmode: disable
+      postgresVersion: 1600
+      timescaledb: false
+      timeInterval: 2s
+    secureJsonData:
+      password: ${REPORT_DB_PASSWORD}
