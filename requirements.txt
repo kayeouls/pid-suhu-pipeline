@@ -1,0 +1,5 @@
+# Dependensi Python untuk menjalankan modul ingestion & test di laptop
+requests==2.32.*
+psycopg2-binary==2.9.*
+paho-mqtt==2.1.0
+pytest==8.*
