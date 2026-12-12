@@ -4,7 +4,7 @@
 
 Setiap anggota menjelaskan file miliknya saat demo.
 
-### Orang 1 - Hulu (sumber data & penyimpanan)
+### Orang 1 - Nazwa (sumber data & penyimpanan)
 | File | Isi |
 |---|---|
 | `db/schema.sql` | 4 schema: `master` (ruang, perangkat), `raw` (data apa adanya), `processed` (data bersih), `ops` (karantina, log, alert). Constraint CHECK/FK/PK = lapisan kualitas kedua |
@@ -30,7 +30,7 @@ Setiap anggota menjelaskan file miliknya saat demo.
 
 **Demo:** trigger DAG di Airflow, tunjukkan data sebelum (`raw`) / sesudah (`processed`), isi `ops.quarantine`.
 
-### Orang 3 - Hilir (penyajian, keamanan, monitoring)
+### Orang 3 - Fira (penyajian, keamanan, monitoring)
 | File | Isi |
 |---|---|
 | `report_api/app.py` | Report API, wajib `X-API-Key`, input divalidasi, log tiap request, endpoint `/metrics` |
