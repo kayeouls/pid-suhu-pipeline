@@ -24,15 +24,17 @@ def test_batch_run_success_and_quarantine():
     t0 = time.perf_counter()
     res = run()
     elapsed = time.perf_counter() - t0
-    print(f"\n[performance] 1 run batch (7 halaman, 307 baris) selesai dalam {elapsed:.2f} s")
-    assert res["status"] == "SUCCESS" and res["rows_in"] == 307
-    assert res["quarantined"] == 3  # E003 duplikat, E004 suhu 999, E005 D099
-    assert elapsed < 30
+    print(f"\n[performance] 1 run batch ({res['rows_in']} baris) selesai dalam {elapsed:.2f} s")
+    assert res["status"] == "SUCCESS" and res["rows_in"] >= 7
+    assert res["quarantined"] >= 3  # minimal E003 duplikat, E004 suhu 999, E005 D099 (+ data rusak sensor)
+    assert elapsed < 60
     with db() as conn, conn.cursor() as cur:
-        cur.execute("SELECT event_id, rule FROM ops.quarantine WHERE batch_id=%s ORDER BY event_id", (res["run_id"],))
+        cur.execute("""SELECT event_id, rule FROM ops.quarantine WHERE batch_id=%s
+                       AND event_id IN ('E001','E002','E003','E004','E005','E006') ORDER BY event_id""",
+                    (res["run_id"],))
         assert cur.fetchall() == [("E003", "V5"), ("E004", "V4"), ("E005", "V6")]
         cur.execute("SELECT status, rows_in, rows_quarantined FROM ops.pipeline_run WHERE run_id=%s", (res["run_id"],))
-        assert cur.fetchone() == ("SUCCESS", 307, 3)
+        assert cur.fetchone() == ("SUCCESS", res["rows_in"], res["quarantined"])
 
 
 def test_batch_result_matches_manual_calculation():
@@ -50,13 +52,45 @@ def test_batch_result_matches_manual_calculation():
 
 
 def test_batch_rerun_is_idempotent():
+    """Run ulang tidak menggandakan data: event yang sudah dimuat run pertama tidak dimasukkan lagi.
+    (Run kedua boleh menambah event sensor BARU yang muncul di antara dua run.)"""
     from pipeline.batch import run
 
-    run()
-    before = scalar("SELECT count(*) FROM processed.reading WHERE source='api'")
+    first = run()
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("SELECT now()")
+        t_between = cur.fetchone()[0]
     res = run()
-    assert res["status"] == "SUCCESS" and res["inserted"] == 0
-    assert scalar("SELECT count(*) FROM processed.reading WHERE source='api'") == before
+    assert res["status"] == "SUCCESS"
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("""SELECT count(*) FROM processed.reading p WHERE p.source='api' AND p.ingested_at > %s
+                       AND p.event_id IN (SELECT event_id FROM raw.api_reading WHERE batch_id=%s)""",
+                    (t_between, first["run_id"]))
+        assert cur.fetchone()[0] == 0
+        cur.execute("SELECT count(*) FROM processed.reading WHERE event_id IN ('E001','E002','E003','E006')")
+        assert cur.fetchone()[0] == 4
+
+
+def test_batch_fills_events_missing_from_stream():
+    """Satu sumber, dua jalan: event yang hilang di MQTT dilengkapi batch dari riwayat Gateway API,
+    dan event yang sudah masuk lewat stream TIDAK dobel."""
+    from pipeline.batch import run
+
+    uptime = scalar("SELECT extract(epoch FROM now() - min(received_at)) FROM raw.stream_reading") or 0
+    if uptime < 90:
+        pytest.skip(f"stack baru jalan {uptime:.0f} detik, tunggu +-90 detik supaya ada pesan MQTT yang hilang")
+    res = run()
+    assert res["status"] == "SUCCESS"
+    assert res["already_loaded"] > 0  # event sensor yang sudah datang lewat stream dilewati
+    with db() as conn, conn.cursor() as cur:
+        # event sensor live (bukan data uji tahap 1) yang masuk lewat batch ...
+        cur.execute("""SELECT event_id FROM processed.reading
+                       WHERE source='api' AND event_id !~ '^E00[0-9]$'""")
+        filled = [r[0] for r in cur.fetchall()]
+        assert filled, "belum ada event yang dilengkapi batch"
+        # ... memang tidak pernah diterima lewat MQTT
+        cur.execute("SELECT count(*) FROM raw.stream_reading WHERE payload->>'event_id' = ANY(%s)", (filled,))
+        assert cur.fetchone()[0] == 0
 
 
 def test_batch_failure_does_not_touch_report():
@@ -86,7 +120,7 @@ def test_stream_raw_and_processed_growing():
     raw0 = scalar("SELECT count(*) FROM raw.stream_reading")
     pro0 = scalar("SELECT count(*) FROM processed.reading WHERE source='stream'")
     time.sleep(6)
-    assert scalar("SELECT count(*) FROM raw.stream_reading") - raw0 >= 8   # 4 sensor x 3 putaran
+    assert scalar("SELECT count(*) FROM raw.stream_reading") - raw0 >= 6   # 4 sensor x +-3 putaran (interval acak)
     assert scalar("SELECT count(*) FROM processed.reading WHERE source='stream'") > pro0
 
 

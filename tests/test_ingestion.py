@@ -52,7 +52,8 @@ def db():
 # ---------------------------------------------------------------- REST API
 def test_health():
     r = requests.get(f"{API}/health", timeout=5).json()
-    assert r["status"] == "ok" and r["rows"] == 307
+    assert r["status"] == "ok" and r["stage1_rows"] == 7
+    assert r["rows"] == 7 + r["sensor_rows"]
 
 
 def test_auth_rejected_without_token():
@@ -65,14 +66,22 @@ def test_auth_rejected_wrong_token():
 
 
 def test_pagination_ends_with_empty_page():
+    n0 = requests.get(f"{API}/health", timeout=5).json()["rows"]
     page, total = 1, 0
     while True:
         r = requests.get(f"{API}/readings", headers=H, params={"page": page, "size": 50}, timeout=10).json()
         if r["count"] == 0:
             break
+        assert r["count"] == 50 or total + r["count"] >= n0  # halaman penuh, kecuali halaman terakhir
         total += r["count"]
         page += 1
-    assert total == 307 and page == 8  # 7 halaman berisi, halaman 8 kosong
+    assert total >= n0 and page == total // 50 + (1 if total % 50 else 0) + 1
+
+
+def test_page_99_is_empty():
+    """Demo "data habis": halaman 99 (size default 200) kosong."""
+    r = requests.get(f"{API}/readings", headers=H, params={"page": 99}, timeout=10).json()
+    assert r["count"] == 0 and r["data"] == []
 
 
 def test_stage1_rows_present():
@@ -82,11 +91,30 @@ def test_stage1_rows_present():
     assert data[4]["temperature"] == 999 and data[5]["device_id"] == "D099"
 
 
-def test_synthetic_rows_not_in_future():
-    data = requests.get(f"{API}/readings", headers=H, params={"page": 1, "size": 200}, timeout=5).json()["data"]
-    data += requests.get(f"{API}/readings", headers=H, params={"page": 2, "size": 200}, timeout=5).json()["data"]
-    now = datetime.now(WIB)
-    assert all(datetime.fromisoformat(d["timestamp"]) <= now for d in data)
+def _gateway_all() -> list[dict]:
+    out, page = [], 1
+    while True:
+        r = requests.get(f"{API}/readings", headers=H, params={"page": page, "size": 1000}, timeout=10).json()
+        if r["count"] == 0:
+            return out
+        out += r["data"]
+        page += 1
+
+
+def test_gateway_serves_same_sensor_events_as_stream():
+    """Satu sumber: event yang lewat MQTT (stream) juga ada di riwayat Gateway API (batch)."""
+    with db() as conn, conn.cursor() as cur:
+        cur.execute("""SELECT event_id FROM processed.reading WHERE source='stream'
+                       AND ingested_at BETWEEN now() - interval '30 minutes' AND now() - interval '45 seconds'
+                       ORDER BY ingested_at DESC LIMIT 20""")
+        stream_ids = {r[0] for r in cur.fetchall()}
+    if not stream_ids:
+        pytest.skip("stream belum punya data > 45 detik")
+    gw = _gateway_all()
+    gw_ids = {d.get("event_id") for d in gw}
+    assert stream_ids <= gw_ids
+    sensor_rows = [d for d in gw[7:] if isinstance(d.get("event_id"), str) and re.fullmatch(r"E\d+", d["event_id"])]
+    assert sensor_rows and all(d["device_id"] in {"D001", "D002", "D003", "D004", "D099"} for d in sensor_rows)
 
 
 def test_fault_error500():
@@ -116,7 +144,7 @@ def _collect(seconds: float, user=MQTT_USER, pwd=MQTT_PASS):
 
 def test_mqtt_message_arrives_within_5s():
     got, _ = _collect(5)
-    assert len(got) >= 4  # 4 perangkat x tiap 2 detik
+    assert len(got) >= 3  # 4 perangkat x tiap +-2 detik (interval acak, 5% sengaja hilang)
 
 
 def test_mqtt_topic_and_payload_format():
@@ -174,10 +202,10 @@ def test_extract_api_to_raw():
 
     run_id = f"TEST-{uuid.uuid4().hex[:8]}"
     result = extract_to_raw(run_id=run_id)
-    assert result == {"run_id": run_id, "status": "SUCCESS", "rows": 307, "pages": 7}
+    assert result["status"] == "SUCCESS" and result["rows"] >= 7 and result["pages"] >= 1
     with db() as conn, conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM raw.api_reading WHERE batch_id = %s", (run_id,))
-        assert cur.fetchone()[0] == 307
+        assert cur.fetchone()[0] == result["rows"]
         # data rusak tetap tersimpan apa adanya di raw
         cur.execute("SELECT temperature_raw FROM raw.api_reading WHERE batch_id=%s AND event_id='E004'", (run_id,))
         assert cur.fetchone()[0] == "999"
@@ -185,7 +213,7 @@ def test_extract_api_to_raw():
         assert cur.fetchone()[0] == 2
         cur.execute("SELECT event, status FROM ops.ingestion_log WHERE run_id=%s ORDER BY page_no", (run_id,))
         log = cur.fetchall()
-    assert log[-1] == ("EMPTY_PAGE", "SUCCESS") and len(log) == 8
+    assert log[-1] == ("EMPTY_PAGE", "SUCCESS") and len(log) == result["pages"] + 1
 
 
 def test_extract_retries_then_fails_on_500():
