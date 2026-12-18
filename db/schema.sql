@@ -33,7 +33,7 @@ CREATE TABLE master.device (
 -- RAW: semua kolom TEXT/JSONB supaya data rusak tetap tersimpan
 -- (bukti "sebelum diproses", bisa diproses ulang kapan saja)
 -- ---------------------------------------------------------------------
--- Sumber 1: REST API Gateway (batch, berhalaman)
+-- Jalur batch: riwayat sensor dari Gateway API (berhalaman). Sensor sama dengan jalur stream
 CREATE TABLE raw.api_reading (
   id              BIGSERIAL PRIMARY KEY,
   batch_id        TEXT NOT NULL,          -- penanda satu kali run, mis. RUN-20261212-0900
@@ -46,7 +46,7 @@ CREATE TABLE raw.api_reading (
   ingested_at     TIMESTAMPTZ DEFAULT now()
 );
 
--- Sumber 2: sensor MQTT (stream, tiap 2 detik)
+-- Jalur stream: sensor yang sama lewat MQTT (±2 detik)
 CREATE TABLE raw.stream_reading (
   id          BIGSERIAL PRIMARY KEY,
   topic       TEXT  NOT NULL,             -- sensors/{room}/{device}/temperature
