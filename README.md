@@ -1,17 +1,18 @@
 # pid-suhu-pipeline
 
-Pipeline data end-to-end untuk monitoring suhu ruang, dengan arsitektur hybrid **batch + stream**:
+Pipeline data end-to-end untuk monitoring suhu ruang, dengan arsitektur hybrid **batch + stream** dari **satu set sensor yang sama** (D001–D004):
 
-- **Batch**: REST API berhalaman (pakai token) diambil tiap jam oleh Airflow → validasi → deduplikasi → join data perangkat → laporan rata-rata suhu per ruang per jam.
-- **Stream**: sensor mengirim data tiap 2 detik lewat MQTT → stream consumer → dashboard live + peringatan ruang kepanasan (rata-rata 1 menit > 35 °C) ke Telegram.
+- **Stream (cepat)**: tiap pembacaan sensor dikirim lewat MQTT (±2 detik sekali) → stream consumer → dashboard live + peringatan ruang kepanasan (rata-rata 1 menit > 35 °C) ke Telegram.
+- **Batch (lengkap)**: pembacaan yang sama juga disimpan di riwayat server IoT (Gateway API). Airflow mengambilnya tiap jam → validasi → deduplikasi → join data perangkat → laporan rata-rata suhu per ruang per jam. Data yang hilang/telat di MQTT ikut terisi di sini.
+- Data yang datang lewat dua jalur tidak dobel karena `event_id` sama (dedup).
 - **Data real**: suhu luar ruangan Kota Malang dari Open-Meteo sebagai pembanding.
 
 ```
-Gateway API (REST) ──▶ Airflow DAG (tiap jam) ──┐
-                                                ├─▶ PostgreSQL ──▶ Report API (API key)
-Simulator ─▶ Mosquitto (MQTT) ─▶ Stream consumer ┤   raw → processed      Grafana dashboard
-Open-Meteo (suhu luar Malang) ─▶ Airflow ────────┘   ops (karantina,      Telegram (gagal / alert)
-                                                      log, alert)
+                  ┌─▶ Mosquitto (MQTT) ─▶ Stream consumer ──────┐  stream: cepat, alert
+Sensor D001–D004 ─┤                                              ├─▶ PostgreSQL ──▶ Report API (API key)
+  (simulator)     └─▶ riwayat ─▶ Gateway API ─▶ Airflow (tiap jam)┤   raw → processed    Grafana dashboard
+                                                                 │   ops (karantina,    Telegram (gagal / alert)
+Open-Meteo (suhu luar Malang) ─▶ Airflow ────────────────────────┘   log, alert)
 ```
 
 ## Komponen
@@ -20,10 +21,12 @@ Open-Meteo (suhu luar Malang) ─▶ Airflow ────────┘   ops (
 |---|---|---|
 | `postgres` | localhost:5432 | Database `sensordb` (schema `master`, `raw`, `processed`, `ops`) |
 | `mosquitto` | localhost:1883 | Broker MQTT, wajib login |
-| `gateway-api` | http://localhost:8000/docs | Sumber data batch: REST API berhalaman + token |
-| `simulator` | – | Sumber data stream: 4 sensor kirim data tiap 2 detik |
+| `gateway-api` | http://localhost:8000/docs | Riwayat sensor (jalur batch): REST API berhalaman + token |
+| `simulator` | – | 4 sensor: kirim lewat MQTT (±2 detik) + catat ke riwayat. 5% pesan MQTT sengaja hilang |
 | `stream-consumer` | – | MQTT → database, validasi, window 1 menit, alert > 35 °C |
-| `airflow` | http://localhost:8080 | Menjalankan pipeline batch tiap jam |
+| `airflow` | http://localhost:8080 | Web Airflow (lihat & trigger DAG) |
+| `airflow-scheduler` | – | Menjalankan pipeline batch tiap jam |
+| `db-setup` | – | Menyiapkan database Airflow & user read-only, lalu berhenti |
 | `report-api` | http://localhost:8001/docs | API laporan, wajib API key |
 | `grafana` | http://localhost:3000 | Dashboard monitoring |
 
@@ -66,6 +69,7 @@ Isi default sudah bisa langsung dipakai. Semua password ada di `.env` dan file i
 | `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID` | kosong | Notifikasi Telegram (opsional, lihat langkah 8) |
 | `FAULT_MODE` | `none` | Simulasi gangguan sumber API: `none`, `timeout`, `error500`, `flaky` |
 | `FAULT_RATE` | `0.1` | Persentase data sensor yang sengaja dirusak (10%) |
+| `MQTT_DROP_RATE` | `0.05` | Persentase pesan MQTT yang sengaja hilang (5%), nanti dilengkapi batch |
 | `ALERT_THRESHOLD` | `35` | Batas suhu alert (°C) |
 
 ## 4. Jalankan
@@ -74,7 +78,7 @@ Isi default sudah bisa langsung dipakai. Semua password ada di `.env` dan file i
 docker compose up -d --build
 docker compose ps
 ```
-Pertama kali butuh ±5–10 menit (download image). Tunggu sampai semua service `Up` / `(healthy)`. Airflow butuh ±1 menit lebih lama dari yang lain.
+Pertama kali butuh ±5–10 menit (download image). Tunggu sampai semua service `Up` / `(healthy)`. Airflow butuh ±2 menit lebih lama dari yang lain. Service `db-setup` memang berhenti sendiri dengan status `Exited (0)` setelah selesai menyiapkan database, itu normal.
 
 ## 5. Buka di browser
 
@@ -94,7 +98,7 @@ Di Airflow, DAG `batch_suhu_per_jam` otomatis jalan tiap jam (menit ke-5). Untuk
 Di Windows PowerShell, tulis `curl.exe`, bukan `curl`.
 
 ```bash
-# Sumber API: dengan token → JSON, tanpa token → 401, halaman habis → "count":0
+# Gateway API (riwayat sensor): dengan token → JSON, tanpa token → 401, halaman habis → "count":0
 curl -H "X-API-Token: dev-token" "http://localhost:8000/readings?page=1&size=5"
 curl "http://localhost:8000/readings?page=1"
 curl -H "X-API-Token: dev-token" "http://localhost:8000/readings?page=99"
@@ -114,6 +118,13 @@ docker compose logs -f stream-consumer
 # Isi database
 docker compose exec postgres psql -U pid -d sensordb -c "SELECT * FROM ops.pipeline_run ORDER BY started_at DESC LIMIT 5;"
 docker compose exec postgres psql -U pid -d sensordb -c "SELECT source, rule, reason, count(*) FROM ops.quarantine GROUP BY 1,2,3 ORDER BY 1,2;"
+
+# Satu sumber, dua jalur: berapa data masuk lewat stream, berapa dilengkapi batch (source = api)
+docker compose exec postgres psql -U pid -d sensordb -c "SELECT source, count(*) FROM processed.reading GROUP BY 1;"
+
+# Pesan yang sengaja hilang di MQTT (nanti muncul lagi lewat batch)
+docker compose logs simulator | findstr drop      # Windows
+docker compose logs simulator | grep drop         # Mac/Linux
 ```
 
 ## 7. Jalankan test
@@ -139,11 +150,11 @@ $env:PYTHONPATH="."; pytest tests/ -v -s
 |---|---|---|
 | `tests/test_quality.py` | aturan V1–V6, test 7 baris (hitung manual), performance 100.000 baris | tidak |
 | `tests/test_stream_window.py` | window 1 menit, alert > 35 °C, notifikasi Telegram | tidak |
-| `tests/test_ingestion.py` | sumber API & MQTT, pagination, retry, schema & constraint DB | ya |
-| `tests/test_pipeline.py` | pipeline batch & stream, karantina, gagal, idempotent, latency | ya |
+| `tests/test_ingestion.py` | Gateway API & MQTT (sumber sama), pagination, retry, schema & constraint DB | ya |
+| `tests/test_pipeline.py` | pipeline batch & stream, batch melengkapi data yang hilang di MQTT, karantina, gagal, idempotent, latency | ya |
 | `tests/test_report_api.py` | API key, user read-only, SQL injection, end-to-end | ya |
 
-Test yang butuh stack otomatis di-skip kalau stack belum jalan. Test alert butuh stack sudah jalan ±4 menit.
+Test yang butuh stack otomatis di-skip kalau stack belum jalan. Test alert butuh stack sudah jalan ±4 menit, test "batch melengkapi stream" ±90 detik.
 
 ## 8. Demo & skenario
 
@@ -175,8 +186,8 @@ docker compose down -v    # matikan dan hapus semua data (database dibuat ulang 
 ```
 db/                  skema database, data awal, user read-only
 mosquitto/config/    konfigurasi broker MQTT
-gateway_api/         sumber data batch (REST API berhalaman)
-simulator/           sumber data stream (sensor MQTT)
+gateway_api/         riwayat sensor untuk jalur batch (REST API berhalaman)
+simulator/           sensor: kirim MQTT (stream) + catat riwayat (batch)
 ingestion/           ambil data API → raw, ambil data Open-Meteo
 quality.py           aturan kualitas data V1–V6
 pipeline/            langkah-langkah pipeline batch
@@ -197,9 +208,12 @@ Detail format data dan pembagian tugas ada di [docs/CATATAN_TIM.md](docs/CATATAN
 |---|---|
 | `port is already allocated` (5432 / 1883 / 3000 / 8000 / 8001 / 8080) | Ada program lain yang memakai port itu, misalnya PostgreSQL yang terinstall di laptop. Matikan program itu, atau ganti angka kiri di `ports` pada `docker-compose.yml` (misal `"5433:5432"`). |
 | `Cannot connect to the Docker daemon` | Docker Desktop belum dibuka / belum *running*. |
+| Airflow: daftar DAG kosong ("No results") | Tombol filter **Running** atau **Failed** di atas tabel sedang aktif (warna biru). Klik tombol itu sekali lagi supaya mati, atau buka http://localhost:8080/home?lastrun=all_states |
+| Airflow: login admin ditolak | Jalankan `docker compose up -d` lagi. Saat start, Airflow selalu membuat user admin & menyamakan password dengan `.env`. Cek dengan `docker compose logs airflow`. |
 | Airflow lama tidak `healthy` / container mati sendiri | RAM Docker kurang. Docker Desktop → Settings → Resources → Memory minimal 4 GB. |
 | `curl` di PowerShell error aneh | Pakai `curl.exe`. |
 | Mengubah file di `db/` tapi database tidak berubah | File `db/` hanya dijalankan saat database pertama dibuat. Jalankan `docker compose down -v` lalu `docker compose up -d`. |
 | Grafana / Report API: `database tidak tersedia` setelah ganti `REPORT_DB_PASSWORD` | Password user read-only dibuat saat database pertama dibuat. Jalankan `docker compose down -v` lalu `up -d` lagi. |
 | Panel "suhu luar Malang" kosong | Open-Meteo butuh internet dan baru diambil saat DAG jalan. Trigger DAG di Airflow. |
 | Test di-skip | Stack belum jalan. Jalankan langkah 4 dulu. |
+| Masih ada data lama E007–E306 di database | Itu data dummy versi lama. Jalankan `docker compose down -v` lalu `docker compose up -d --build`. |

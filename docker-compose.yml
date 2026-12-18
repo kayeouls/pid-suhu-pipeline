@@ -1,7 +1,43 @@
 # Semua service pipeline suhu ruang.
-#   Sumber data : postgres (master), gateway-api (batch), simulator -> mosquitto (stream)
+#   Sumber data : postgres (master), simulator = SATU set sensor:
+#                 -> mosquitto (stream, cepat)  dan  -> riwayat -> gateway-api (batch, lengkap)
 #   Pemrosesan  : airflow (batch per jam), stream-consumer (window + alert)
 #   Penyajian   : report-api, grafana
+
+x-airflow-common: &airflow-common
+    image: apache/airflow:2.10.5-python3.11
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-pid}:${POSTGRES_PASSWORD:-pidpass}@postgres:5432/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_FOLDER: /opt/project/dags
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Jakarta
+      AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Asia/Jakarta
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-ganti-secret-ini}
+      AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
+      # hemat RAM untuk laptop
+      AIRFLOW__WEBSERVER__WORKERS: "2"
+      AIRFLOW__CORE__PARALLELISM: "4"
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+      PYTHONPATH: /opt/project
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-sensordb}
+      POSTGRES_USER: ${POSTGRES_USER:-pid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pidpass}
+      GATEWAY_URL: http://gateway-api:8000
+      GATEWAY_TOKEN: ${GATEWAY_TOKEN:-dev-token}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    volumes:
+      - ./dags:/opt/project/dags:ro
+      - ./pipeline:/opt/project/pipeline:ro
+      - ./ingestion:/opt/project/ingestion:ro
+      - ./monitoring:/opt/project/monitoring:ro
+      - ./quality.py:/opt/project/quality.py:ro
+    restart: unless-stopped
 
 services:
   postgres:
@@ -10,12 +46,10 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-sensordb}
       POSTGRES_USER: ${POSTGRES_USER:-pid}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pidpass}
-      REPORT_DB_PASSWORD: ${REPORT_DB_PASSWORD:-readerpass}
       TZ: Asia/Jakarta
     ports: ["5432:5432"]
     volumes:
       - ./db/schema.sql:/docker-entrypoint-initdb.d/01_schema.sql:ro
-      - ./db/02_roles_and_airflow.sh:/docker-entrypoint-initdb.d/02_roles_and_airflow.sh:ro
       - pgdata:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
@@ -23,6 +57,22 @@ services:
       timeout: 3s
       retries: 20
     restart: unless-stopped
+
+  # Menyiapkan database airflow & user read-only, tiap kali `up` (aman diulang)
+  db-setup:
+    image: postgres:16
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-sensordb}
+      POSTGRES_USER: ${POSTGRES_USER:-pid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pidpass}
+      REPORT_DB_PASSWORD: ${REPORT_DB_PASSWORD:-readerpass}
+    volumes:
+      - ./db/setup.sh:/setup.sh:ro
+    command: ["sh", "/setup.sh"]
+    restart: "no"
 
   mosquitto:
     image: eclipse-mosquitto:2.0.18
@@ -53,7 +103,10 @@ services:
     environment:
       GATEWAY_TOKEN: ${GATEWAY_TOKEN:-dev-token}
       FAULT_MODE: ${FAULT_MODE:-none}
+      HISTORY_DIR: /data
     ports: ["8000:8000"]
+    volumes:
+      - sensorhistory:/data:ro   # riwayat sensor yang ditulis simulator
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 5s
@@ -73,6 +126,10 @@ services:
       INTERVAL: ${SIM_INTERVAL:-2}
       FAULT_RATE: ${FAULT_RATE:-0.1}
       HOT_ROOM: ${HOT_ROOM:-R103}
+      MQTT_DROP_RATE: ${MQTT_DROP_RATE:-0.05}
+      HISTORY_DIR: /data
+    volumes:
+      - sensorhistory:/data      # semua pembacaan dicatat di sini (dibaca gateway-api)
     restart: unless-stopped
 
   stream-consumer:
@@ -98,62 +155,49 @@ services:
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
     restart: unless-stopped
 
+  # Airflow webserver (http://localhost:8080): juga menyiapkan database & user admin
   airflow:
-    image: apache/airflow:2.10.5-python3.11
+    <<: *airflow-common
     depends_on:
-      postgres:
-        condition: service_healthy
+      db-setup:
+        condition: service_completed_successfully
       gateway-api:
         condition: service_healthy
-    environment:
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER:-pid}:${POSTGRES_PASSWORD:-pidpass}@postgres:5432/airflow
-      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      AIRFLOW__CORE__DAGS_FOLDER: /opt/project/dags
-      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
-      AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Jakarta
-      AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Asia/Jakarta
-      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-ganti-secret-ini}
-      AIRFLOW__SCHEDULER__DAG_DIR_LIST_INTERVAL: "30"
-      AIRFLOW_ADMIN_USER: ${AIRFLOW_ADMIN_USER:-admin}
-      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
-      PYTHONPATH: /opt/project
-      POSTGRES_HOST: postgres
-      POSTGRES_DB: ${POSTGRES_DB:-sensordb}
-      POSTGRES_USER: ${POSTGRES_USER:-pid}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pidpass}
-      GATEWAY_URL: http://gateway-api:8000
-      GATEWAY_TOKEN: ${GATEWAY_TOKEN:-dev-token}
-      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
-      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
-    command: >
-      bash -c 'airflow db migrate &&
-               (airflow users create --role Admin --username "$$AIRFLOW_ADMIN_USER" --password "$$AIRFLOW_ADMIN_PASSWORD"
-                  --firstname Admin --lastname PID --email admin@example.com || true) &&
-               (airflow scheduler &) &&
-               exec airflow webserver --port 8080'
+    # Tiap baris = 1 perintah (block "|" menjaga baris tetap terpisah).
+    # User admin dibuat kalau belum ada, lalu password-nya disamakan dengan .env.
+    command:
+      - bash
+      - -c
+      - |
+        set -e
+        airflow db migrate
+        airflow users create --role Admin --username "$$AIRFLOW_ADMIN_USER" --password "$$AIRFLOW_ADMIN_PASSWORD" --firstname Admin --lastname PID --email admin@example.com || echo "user $$AIRFLOW_ADMIN_USER sudah ada"
+        airflow users reset-password --username "$$AIRFLOW_ADMIN_USER" --password "$$AIRFLOW_ADMIN_PASSWORD"
+        exec airflow webserver --port 8080
     ports: ["8080:8080"]
-    volumes:
-      - ./dags:/opt/project/dags:ro
-      - ./pipeline:/opt/project/pipeline:ro
-      - ./ingestion:/opt/project/ingestion:ro
-      - ./monitoring:/opt/project/monitoring:ro
-      - ./quality.py:/opt/project/quality.py:ro
     healthcheck:
       test: ["CMD", "curl", "-fs", "http://localhost:8080/health"]
       interval: 15s
-      timeout: 5s
+      timeout: 10s
       retries: 20
-      start_period: 60s
-    restart: unless-stopped
+      start_period: 120s
+
+  # Airflow scheduler: membaca folder dags/ dan menjalankan DAG sesuai jadwal.
+  # Service terpisah supaya kalau mati, Docker otomatis menyalakan ulang.
+  airflow-scheduler:
+    <<: *airflow-common
+    depends_on:
+      airflow:
+        condition: service_healthy
+    command: ["scheduler"]
 
   report-api:
     build:
       context: .
       dockerfile: report_api/Dockerfile
     depends_on:
-      postgres:
-        condition: service_healthy
+      db-setup:
+        condition: service_completed_successfully
     environment:
       REPORT_API_KEY: ${REPORT_API_KEY:-report-key}
       POSTGRES_HOST: postgres
@@ -166,8 +210,8 @@ services:
   grafana:
     image: grafana/grafana:11.4.0
     depends_on:
-      postgres:
-        condition: service_healthy
+      db-setup:
+        condition: service_completed_successfully
     environment:
       GF_SECURITY_ADMIN_USER: ${GRAFANA_USER:-admin}
       GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
@@ -183,6 +227,7 @@ services:
     restart: unless-stopped
 
 volumes:
+  sensorhistory:
   pgdata:
   mqttdata:
   grafanadata:
