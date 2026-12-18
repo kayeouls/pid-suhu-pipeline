@@ -239,7 +239,7 @@
     },
     {
       "id": 5,
-      "title": "Suhu live per ruang (stream, tiap 2 detik)",
+      "title": "Suhu live per ruang (stream, ±2 detik)",
       "type": "timeseries",
       "datasource": {
         "type": "grafana-postgresql-datasource",
