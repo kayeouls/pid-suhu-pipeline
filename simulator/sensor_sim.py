@@ -1,8 +1,21 @@
 """
-Sensor Simulator MQTT
-================================================
-Sumber 2 (STREAM): tiap INTERVAL detik (default 2), setiap perangkat
-mengirim 1 pembacaan suhu ke broker Mosquitto.
+Sensor Simulator (SATU sumber data untuk jalur stream DAN batch)
+================================================================
+Seperti di dunia nyata, hanya ada satu kumpulan sensor (D001-D004).
+Setiap pembacaan sensor dikirim lewat 2 jalan:
+
+1. MQTT (jalur STREAM, cepat): dikirim ke broker Mosquitto saat itu juga.
+   Sebagian kecil pesan (MQTT_DROP_RATE, default 5%) sengaja TIDAK terkirim
+   untuk mensimulasikan sinyal/WiFi putus.
+2. Riwayat di server IoT (jalur BATCH, lengkap): SEMUA pembacaan dicatat ke
+   file riwayat (HISTORY_DIR, 1 file per jam). Gateway API menyajikan file ini,
+   lalu Airflow mengambilnya tiap jam -> data yang hilang di MQTT ikut terisi.
+
+event_id sama di kedua jalur, jadi data yang datang dari dua jalan tidak dobel
+(dedup event_id di processed.reading).
+
+Interval antar putaran acak (INTERVAL x 0.5 - 1.5, rata-rata INTERVAL detik),
+jadi jumlah data tiap periode tidak selalu sama.
 
 Topik   : sensors/{room_id}/{device_id}/temperature
 Payload : {"event_id","device_id","timestamp","temperature"}  (JSON, QoS 1)
@@ -15,8 +28,10 @@ Fault injection (FAULT_RATE, default 10%) supaya aturan kualitas bisa didemokan:
   unknown_device -> device_id = D099 (tidak terdaftar)
   future_ts      -> timestamp besok
   missing_field  -> field temperature dihapus
-  duplicate      -> kirim ulang pesan sebelumnya (event_id sama)
+  duplicate      -> kirim ulang pesan sebelumnya (event_id sama), hanya di MQTT
+                    (gangguan jaringan, bukan data baru -> tidak dicatat ulang di riwayat)
   bad_id         -> event_id tidak berformat E+angka
+Kerusakan selain duplicate berasal dari sensor, jadi muncul di KEDUA jalur.
 """
 import json
 import os
@@ -33,6 +48,9 @@ PWD = os.getenv("MQTT_PASSWORD", "sensorpass")
 INTERVAL = float(os.getenv("INTERVAL", "2"))
 FAULT_RATE = float(os.getenv("FAULT_RATE", "0.1"))
 HOT_ROOM = os.getenv("HOT_ROOM", "R103")
+MQTT_DROP_RATE = float(os.getenv("MQTT_DROP_RATE", "0.05"))
+HISTORY_DIR = os.getenv("HISTORY_DIR", "/data")
+HISTORY_KEEP_HOURS = 3  # file riwayat lebih lama dari ini dihapus
 WIB = timezone(timedelta(hours=7))
 DEVICES = {"D001": "R101", "D002": "R101", "D003": "R102", "D004": "R103"}
 FAULTS = ["invalid_temp", "unknown_device", "future_ts", "missing_field", "duplicate", "bad_id"]
@@ -84,7 +102,27 @@ def inject_fault(msg: dict, last: dict | None, seq: int):
     return msg, fault
 
 
+def history_file(now: datetime) -> str:
+    return os.path.join(HISTORY_DIR, f"events-{now:%Y%m%d%H}.jsonl")
+
+
+def save_history(msg: dict) -> None:
+    """Catat 1 pembacaan ke riwayat server IoT (dibaca Gateway API)."""
+    line = json.dumps({"written_at": time.time(), "event": msg})
+    with open(history_file(datetime.now(WIB)), "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def cleanup_history() -> None:
+    limit = time.time() - HISTORY_KEEP_HOURS * 3600
+    for name in os.listdir(HISTORY_DIR):
+        path = os.path.join(HISTORY_DIR, name)
+        if name.startswith("events-") and os.path.getmtime(path) < limit:
+            os.remove(path)
+
+
 def main():
+    os.makedirs(HISTORY_DIR, exist_ok=True)
     client = connect()
     seq, last = 0, None
     while True:
@@ -97,10 +135,18 @@ def main():
                 msg, fault = inject_fault(msg, last and last[1], seq)
                 if fault == "duplicate":
                     topic = last[0]  # kirim ulang persis: topik & payload sama
-            client.publish(topic, json.dumps(msg), qos=1)
-            print(f"[pub] {topic} {json.dumps(msg)} fault={fault}", flush=True)
+            if fault != "duplicate":
+                save_history(msg)  # semua pembacaan sensor masuk riwayat (jalur batch)
+            if fault != "duplicate" and random.random() < MQTT_DROP_RATE:
+                print(f"[drop] {topic} {json.dumps(msg)} TIDAK terkirim lewat MQTT "
+                      f"(simulasi sinyal putus, nanti dilengkapi batch)", flush=True)
+            else:
+                client.publish(topic, json.dumps(msg), qos=1)
+                print(f"[pub] {topic} {json.dumps(msg)} fault={fault}", flush=True)
             last = (topic, msg)
-        time.sleep(INTERVAL)
+        if seq % 400 < len(DEVICES):  # sesekali bersihkan riwayat lama
+            cleanup_history()
+        time.sleep(INTERVAL * random.uniform(0.5, 1.5))
 
 
 if __name__ == "__main__":
