@@ -29,7 +29,7 @@ from ingestion.db import get_conn
 
 API_URL = os.getenv("GATEWAY_URL", "http://localhost:8000")
 TOKEN = os.getenv("GATEWAY_TOKEN", "dev-token")
-PAGE_SIZE = int(os.getenv("PAGE_SIZE", "50"))
+PAGE_SIZE = int(os.getenv("PAGE_SIZE", "200"))
 REQUEST_TIMEOUT = 10
 MAX_RETRIES = 3
 BACKOFF = [2, 4, 8]
